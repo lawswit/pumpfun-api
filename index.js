@@ -1,17 +1,25 @@
 import { call, addr, API, KEY_URL, MemecoinApiError } from './lib/client.js';
-import { usd, pct, num, short, ago, yes, table } from './lib/format.js';
 export { API, KEY_URL, MemecoinApiError };
 
 // pump.fun calls from memecoinapi.com. Path values are positional, the rest go in the last argument:
 // pump.firstBuyers(mint, { limit: 20 }). Every call returns the endpoint's data.
+
+/** Path segment for a launchpad slug (e.g. 'pumpfun', 'letsbonk'), not a Solana address. */
+function slug(s) {
+  if (typeof s !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(s)) {
+    throw new MemecoinApiError(`That doesn't look like a launchpad: ${s}`, 400, 'bad_launchpad');
+  }
+  return encodeURIComponent(s);
+}
+
 function ep(method, path, pathNames, queryNames) {
   return (...args) => {
-    const o = args.length > pathNames.length && typeof args[pathNames.length] === 'object' ? args[pathNames.length] : {};
+    const o = args.length > pathNames.length && args[pathNames.length] && typeof args[pathNames.length] === 'object' ? args[pathNames.length] : {};
     let p = path;
-    pathNames.forEach((n, i) => { p = p.replace(':' + n, addr(args[i], n)); });
+    pathNames.forEach((n, i) => { p = p.replace(':' + n, n === 'pad' ? slug(args[i]) : addr(args[i], n)); });
     const query = {};
     for (const n of queryNames) if (o[n] != null) query[n] = o[n];
-    return call(p, { key: o.key, query });
+    return call(p, { key: o.key, query, timeoutMs: o.timeoutMs, signal: o.signal });
   };
 }
 
@@ -81,13 +89,24 @@ export const pump = {
 };
 
 /** Live launches, graduations or one coin's trades over WebSocket (Node 22+, or pass WebSocketImpl). */
-export function stream({ channel = 'launches', mint, onEvent, key = process.env.MEMECOINAPI_KEY, WebSocketImpl = globalThis.WebSocket } = {}) {
+export function stream({ channel = 'launches', mint, onEvent, onError, onClose, reconnect = false, maxReconnectMs = 30000, key = process.env.MEMECOINAPI_KEY, WebSocketImpl = globalThis.WebSocket } = {}) {
   if (!key) throw new MemecoinApiError('No API key. Make one at ' + KEY_URL, 401, 'missing_api_key');
   if (!WebSocketImpl) throw new Error('No WebSocket in this Node: use Node 22+ or pass WebSocketImpl.');
-  const ws = new WebSocketImpl(API.replace(/^http/, 'ws') + '/v1/memecoin/stream?key=' + encodeURIComponent(key));
-  ws.onopen = () => ws.send(JSON.stringify(mint ? { subscribe: channel, mint } : { subscribe: channel }));
-  ws.onmessage = (m) => { let e; try { e = JSON.parse(m.data); } catch { return; } if (e.type !== 'subscribed') onEvent?.(e); };
-  return ws;
+  let stopped = false, attempt = 0, timer;
+  const connect = () => {
+    const ws = new WebSocketImpl(API.replace(/^http/, 'ws') + '/v1/memecoin/stream?key=' + encodeURIComponent(key));
+    ws.onopen = () => { attempt = 0; ws.send(JSON.stringify(mint ? { subscribe: channel, mint } : { subscribe: channel })); };
+    ws.onmessage = (m) => { let e; try { e = JSON.parse(m.data); } catch { return; } if (e.type !== 'subscribed') onEvent?.(e); };
+    ws.onerror = (e) => onError?.(e);
+    ws.onclose = (e) => {
+      onClose?.(e);
+      if (reconnect && !stopped) timer = setTimeout(connect, Math.min(1000 * 2 ** attempt++, maxReconnectMs));
+    };
+    const close = ws.close?.bind(ws);
+    ws.close = (...a) => { stopped = true; clearTimeout(timer); return close?.(...a); };
+    return ws;
+  };
+  return connect();
 }
 
 export default pump;
